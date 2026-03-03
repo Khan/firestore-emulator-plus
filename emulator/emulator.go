@@ -74,10 +74,12 @@ func run(a args) error {
 	const triggerString = "LegacySystemExit"
 
 	stderrWriter := &prefixWriter{
-		prefix:    "stderr: ",
-		w:         os.Stderr,
-		trigger:   triggerString,
-		triggerCh: make(chan struct{}),
+		prefix:     "stderr: ",
+		w:          os.Stderr,
+		seenSubstr: "INFO: Exporting emulator data to",
+		seenCh:     make(chan struct{}),
+		trigger:    triggerString,
+		triggerCh:  make(chan struct{}),
 	}
 
 	cmd := exec.Command("gcloud", gcloudArgs...)
@@ -119,9 +121,13 @@ func run(a args) error {
 		}
 		log("emulator stopped")
 		if a.BackingFile != "" {
-			log("saving backing file...")
-			if err := saveExport(exportTmpDir, a.BackingFile); err != nil {
-				return fmt.Errorf("saving backing file: %w", err)
+			if stderrWriter.seen() {
+				log("saving backing file...")
+				if err := saveExport(exportTmpDir, a.BackingFile); err != nil {
+					return fmt.Errorf("saving backing file: %w", err)
+				}
+			} else {
+				log("no emulator data was exported, nothing to save")
 			}
 		}
 	case err := <-done:
