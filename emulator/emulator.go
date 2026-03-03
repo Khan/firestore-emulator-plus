@@ -19,32 +19,6 @@ func log(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, logPrefix+format+"\n", a...)
 }
 
-func killProcessGroup(cmd *exec.Cmd) {
-	if cmd.Process == nil {
-		return
-	}
-	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-}
-
-// shutdown calls the emulator's REST shutdown endpoint.
-func shutdown(host string, port int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	url := fmt.Sprintf("http://%s:%d/shutdown", host, port)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
-	if err != nil {
-		log("shutdown request failed: %v", err)
-		return
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		log("shutdown request failed: %v", err)
-		return
-	}
-	resp.Body.Close()
-}
-
 type args struct {
 	Host        string `arg:"--host" default:"localhost" help:"host the Firestore emulator listens on"`
 	Port        int    `arg:"--port" default:"8080" help:"port the Firestore emulator listens on"`
@@ -156,4 +130,30 @@ func run(a args) error {
 		}
 	}
 	return nil
+}
+
+func killProcessGroup(cmd *exec.Cmd) {
+	if cmd.Process == nil {
+		return
+	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
+
+// shutdown calls the emulator's REST shutdown endpoint.
+func shutdown(host string, port int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	url := fmt.Sprintf("http://%s:%d/shutdown", host, port)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	if err != nil {
+		log("shutdown request failed: %v", err)
+		return
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		log("shutdown request failed: %v", err)
+		return
+	}
+	resp.Body.Close()
 }
