@@ -1,11 +1,14 @@
 package emulator
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"syscall"
+	"time"
 
 	arg "github.com/alexflint/go-arg"
 )
@@ -21,6 +24,25 @@ func killProcessGroup(cmd *exec.Cmd) {
 		return
 	}
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+}
+
+// shutdown calls the emulator's REST shutdown endpoint.
+func shutdown(host string, port int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	url := fmt.Sprintf("http://%s:%d/shutdown", host, port)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	if err != nil {
+		log("shutdown request failed: %v", err)
+		return
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		log("shutdown request failed: %v", err)
+		return
+	}
+	resp.Body.Close()
 }
 
 type args struct {
@@ -44,9 +66,21 @@ func run(a args) error {
 		fmt.Sprintf("--host-port=%s:%d", a.Host, a.Port),
 	}
 
+	// triggerString is a substring of the line the emulator writes to stderr
+	// after /shutdown is called and the export completes. When we see it we
+	// know it's safe to kill the process group.
+	const triggerString = "LegacySystemExit"
+
+	stderrWriter := &prefixWriter{
+		prefix:    "stderr: ",
+		w:         os.Stderr,
+		trigger:   triggerString,
+		triggerCh: make(chan struct{}),
+	}
+
 	cmd := exec.Command("gcloud", gcloudArgs...)
 	cmd.Stdout = &prefixWriter{prefix: "stdout: ", w: os.Stdout}
-	cmd.Stderr = &prefixWriter{prefix: "stderr: ", w: os.Stderr}
+	cmd.Stderr = stderrWriter
 	cmd.Stdin = os.Stdin
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -62,8 +96,25 @@ func run(a args) error {
 
 	select {
 	case <-sigCh:
-		killProcessGroup(cmd)
-		<-done
+		// Print a blank line so the next log line appears on its own line
+		// rather than after the ^C that the terminal echoes on Ctrl-C.
+		fmt.Fprintln(os.Stderr)
+		log("shutting down...")
+		shutdown(a.Host, a.Port)
+		log("waiting for emulator to finish exporting...")
+		stderrWriter.activateTrigger()
+		select {
+		case <-stderrWriter.triggerCh:
+			log("export complete, killing emulator process group")
+			killProcessGroup(cmd)
+			<-done
+		case <-done:
+			log("emulator exited on its own")
+		case <-time.After(30 * time.Second):
+			log("timed out waiting for export, killing emulator process group")
+			killProcessGroup(cmd)
+			<-done
+		}
 		log("emulator stopped")
 	case err := <-done:
 		if err != nil {
@@ -72,4 +123,3 @@ func run(a args) error {
 	}
 	return nil
 }
-

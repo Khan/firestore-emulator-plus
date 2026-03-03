@@ -1,8 +1,10 @@
 package emulator
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +19,50 @@ import (
 	"cloud.google.com/go/datastore"
 )
 
+// TestMain allows the test binary to double as a fake gcloud subprocess when
+// TEST_FAKE_GCLOUD=1 is set, avoiding the need for a separate fake binary.
+func TestMain(m *testing.M) {
+	if os.Getenv("TEST_FAKE_GCLOUD") == "1" {
+		runFakeGcloud()
+	}
+	os.Exit(m.Run())
+}
+
+// runFakeGcloud is a minimal emulator stub. It serves a /shutdown endpoint
+// that emits the trigger line the wrapper watches for, then exits.
+func runFakeGcloud() {
+	if pidFile := os.Getenv("TEST_FAKE_GCLOUD_PID_FILE"); pidFile != "" {
+		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0644)
+	}
+
+	var hostPort string
+	for _, arg := range os.Args {
+		if v, ok := strings.CutPrefix(arg, "--host-port="); ok {
+			hostPort = v
+		}
+	}
+	if hostPort == "" {
+		hostPort = "localhost:8080"
+	}
+
+	http.HandleFunc("/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		// Delay briefly so the wrapper has time to call activateTrigger()
+		// before we emit the trigger line, avoiding a race.
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			fmt.Fprintln(os.Stderr, "LegacySystemExit")
+			time.Sleep(50 * time.Millisecond)
+			os.Exit(0)
+		}()
+	})
+	if err := http.ListenAndServe(hostPort, nil); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
 // buildWrapper compiles the wrapper binary and returns its directory and path.
 func buildWrapper(t *testing.T) (string, string) {
 	t.Helper()
@@ -29,57 +75,59 @@ func buildWrapper(t *testing.T) (string, string) {
 	return dir, binaryPath
 }
 
-// TestSignalKillsProcessGroup verifies that sending SIGTERM to the wrapper
-// kills the entire process group, including gcloud's child processes.
-func TestSignalKillsProcessGroup(t *testing.T) {
-	dir, binaryPath := buildWrapper(t)
-
-	// Write a fake gcloud that starts a sleep subprocess (simulating the Java
-	// emulator) and records its PID, then waits for it.
-	childPIDFile := filepath.Join(dir, "child.pid")
-	script := fmt.Sprintf("#!/bin/bash\nsleep 100 &\necho $! > %s\nwait\n", childPIDFile)
-	if err := os.WriteFile(filepath.Join(dir, "gcloud"), []byte(script), 0755); err != nil {
-		t.Fatal(err)
-	}
-
-	// Run the wrapper with our fake gcloud prepended to PATH.
-	cmd := exec.Command(binaryPath)
-	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Poll until the child PID file appears, meaning gcloud has started its
-	// subprocess.
-	var childPID int
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		data, err := os.ReadFile(childPIDFile)
-		if err == nil {
-			fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &childPID)
-			if childPID > 0 {
-				break
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if childPID == 0 {
-		t.Fatal("timed out waiting for child process to start")
-	}
-
-	// Send SIGTERM to the wrapper and wait for it to exit.
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	_ = cmd.Wait()
-
-	// Verify the grandchild (sleep) is also dead.
-	proc, err := os.FindProcess(childPID)
+// setupFakeGcloud symlinks the test binary into dir as "gcloud" and returns
+// the extra environment variables needed to activate fake-gcloud mode.
+func setupFakeGcloud(t *testing.T, dir string) []string {
+	t.Helper()
+	testBinary, err := os.Executable()
 	if err != nil {
-		return // already gone
+		t.Fatal(err)
 	}
-	if err := proc.Signal(syscall.Signal(0)); err == nil {
-		t.Error("grandchild process is still alive after SIGTERM")
+	if err := os.Symlink(testBinary, filepath.Join(dir, "gcloud")); err != nil {
+		t.Fatal(err)
+	}
+	return []string{"TEST_FAKE_GCLOUD=1"}
+}
+
+// logScanner reads lines from r, forwards them to stderr, and makes them
+// available for waitForLine assertions.
+type logScanner struct {
+	ch chan string
+}
+
+func newLogScanner(r io.Reader) *logScanner {
+	ls := &logScanner{ch: make(chan string, 256)}
+	go func() {
+		defer close(ls.ch)
+		scanner := bufio.NewScanner(r)
+		for scanner.Scan() {
+			line := scanner.Text()
+			fmt.Fprintln(os.Stderr, line)
+			ls.ch <- line
+		}
+	}()
+	return ls
+}
+
+// waitForLine fails the test if a line containing substr is not seen within
+// 1 second.
+func (ls *logScanner) waitForLine(t *testing.T, substr string) {
+	t.Helper()
+	timeout := time.After(1 * time.Second)
+	for {
+		select {
+		case line, ok := <-ls.ch:
+			if !ok {
+				t.Errorf("log stream closed without seeing line containing %q", substr)
+				return
+			}
+			if strings.Contains(line, substr) {
+				return
+			}
+		case <-timeout:
+			t.Errorf("timed out after 1s waiting for log line containing %q", substr)
+			return
+		}
 	}
 }
 
@@ -99,9 +147,10 @@ func freePort(t *testing.T) int {
 func waitForEmulator(t *testing.T, port int) {
 	t.Helper()
 	url := fmt.Sprintf("http://localhost:%d/", port)
+	client := &http.Client{Timeout: 5 * time.Second}
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(url)
+		resp, err := client.Get(url)
 		if err == nil {
 			resp.Body.Close()
 			return
@@ -111,8 +160,70 @@ func waitForEmulator(t *testing.T, port int) {
 	t.Fatal("timed out waiting for emulator to be ready")
 }
 
-// TestEmulatorPutAndGet starts the real Firestore emulator and verifies that
-// an entity written via the Datastore client can be read back correctly.
+// TestSignalKillsProcessGroup verifies that sending SIGTERM to the wrapper
+// calls /shutdown, waits for the export-complete trigger line, kills the
+// process group, and logs the expected messages.
+func TestSignalKillsProcessGroup(t *testing.T) {
+	fakeDir, binaryPath := buildWrapper(t)
+	fakeEnv := setupFakeGcloud(t, fakeDir)
+	port := freePort(t)
+	pidFile := filepath.Join(fakeDir, "gcloud.pid")
+
+	cmd := exec.Command(binaryPath, "--port", strconv.Itoa(port))
+	cmd.Env = append(append(os.Environ(), fakeEnv...),
+		"PATH="+fakeDir+":"+os.Getenv("PATH"),
+		"TEST_FAKE_GCLOUD_PID_FILE="+pidFile,
+	)
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls := newLogScanner(stderrPipe)
+
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for the fake gcloud to write its PID, indicating it has started.
+	var gcloudPID int
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(pidFile)
+		if err == nil {
+			fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &gcloudPID)
+			if gcloudPID > 0 {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if gcloudPID == 0 {
+		t.Fatal("timed out waiting for fake gcloud to start")
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+
+	ls.waitForLine(t, "shutting down...")
+	ls.waitForLine(t, "waiting for emulator to finish exporting...")
+	ls.waitForLine(t, "export complete, killing emulator process group")
+	ls.waitForLine(t, "emulator stopped")
+
+	_ = cmd.Wait()
+
+	// Verify the fake gcloud process is also dead.
+	proc, err := os.FindProcess(gcloudPID)
+	if err != nil {
+		return // already gone
+	}
+	if err := proc.Signal(syscall.Signal(0)); err == nil {
+		t.Error("fake gcloud process is still alive after shutdown")
+	}
+}
+
+// TestEmulatorPutAndGet starts the real Firestore emulator, writes an entity,
+// and reads it back.
 func TestEmulatorPutAndGet(t *testing.T) {
 	if _, err := exec.LookPath("gcloud"); err != nil {
 		t.Fatal(err)
@@ -124,6 +235,7 @@ func TestEmulatorPutAndGet(t *testing.T) {
 	cmd := exec.Command(binaryPath, "--port", strconv.Itoa(port))
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +278,6 @@ func TestEmulatorPutAndGet(t *testing.T) {
 func TestEmulatorExitError(t *testing.T) {
 	dir, binaryPath := buildWrapper(t)
 
-	// Write a fake gcloud that exits immediately with a non-zero exit code.
 	script := "#!/bin/bash\nexit 1\n"
 	if err := os.WriteFile(filepath.Join(dir, "gcloud"), []byte(script), 0755); err != nil {
 		t.Fatal(err)
@@ -174,8 +285,7 @@ func TestEmulatorExitError(t *testing.T) {
 
 	cmd := exec.Command(binaryPath)
 	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
-	err := cmd.Run()
-	if err == nil {
+	if err := cmd.Run(); err == nil {
 		t.Fatal("expected wrapper to exit with a non-zero exit code, but it exited successfully")
 	}
 }
