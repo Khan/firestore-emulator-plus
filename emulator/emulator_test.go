@@ -273,6 +273,73 @@ func TestEmulatorPutAndGet(t *testing.T) {
 	}
 }
 
+// TestPersistence verifies that data written during one emulator run survives
+// across a restart via the --backing-file flag.
+func TestPersistence(t *testing.T) {
+	if _, err := exec.LookPath("gcloud"); err != nil {
+		t.Fatal(err)
+	}
+
+	_, binaryPath := buildWrapper(t)
+	backingFile := filepath.Join(t.TempDir(), "data.tar.gz")
+	port := freePort(t)
+
+	startEmulator := func() (*exec.Cmd, func()) {
+		cmd := exec.Command(binaryPath,
+			"--port", strconv.Itoa(port),
+			"--backing-file", backingFile,
+		)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitForEmulator(t, port)
+		stop := func() {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			_ = cmd.Wait()
+		}
+		return cmd, stop
+	}
+
+	ctx := context.Background()
+	t.Setenv("DATASTORE_EMULATOR_HOST", fmt.Sprintf("localhost:%d", port))
+
+	// First run: write an entity and stop cleanly.
+	_, stop := startEmulator()
+
+	client, err := datastore.NewClient(ctx, "test-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type Entity struct{ Value string }
+	key, err := client.Put(ctx, datastore.IncompleteKey("Thing", nil), &Entity{Value: "persisted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.Close()
+	stop()
+
+	// Second run: verify the entity survived the restart.
+	_, stop2 := startEmulator()
+	defer stop2()
+
+	client2, err := datastore.NewClient(ctx, "test-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client2.Close()
+
+	got := &Entity{}
+	if err := client2.Get(ctx, key, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Value != "persisted" {
+		t.Errorf("got %q, want %q", got.Value, "persisted")
+	}
+}
+
 // TestEmulatorExitError verifies that when gcloud exits with a non-zero exit
 // code, the wrapper also exits with a non-zero exit code.
 func TestEmulatorExitError(t *testing.T) {

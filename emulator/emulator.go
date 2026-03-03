@@ -46,8 +46,9 @@ func shutdown(host string, port int) {
 }
 
 type args struct {
-	Host string `arg:"--host" default:"localhost" help:"host the Firestore emulator listens on"`
-	Port int    `arg:"--port" default:"8080" help:"port the Firestore emulator listens on"`
+	Host        string `arg:"--host" default:"localhost" help:"host the Firestore emulator listens on"`
+	Port        int    `arg:"--port" default:"8080" help:"port the Firestore emulator listens on"`
+	BackingFile string `arg:"--backing-file" placeholder:"FILE" help:"path to tar.gz file for persistent emulator data"`
 }
 
 func Main() {
@@ -60,10 +61,37 @@ func Main() {
 }
 
 func run(a args) error {
+	// Always create an export dir so the emulator saves state on a clean exit.
+	exportTmpDir, err := os.MkdirTemp("", "firestore-emulator-export-*")
+	if err != nil {
+		return fmt.Errorf("creating export temp dir: %w", err)
+	}
+	defer os.RemoveAll(exportTmpDir)
+
 	gcloudArgs := []string{
 		"emulators", "firestore", "start",
 		"--database-mode=datastore-mode",
 		fmt.Sprintf("--host-port=%s:%d", a.Host, a.Port),
+		"--export-on-exit=" + exportTmpDir,
+	}
+
+	if a.BackingFile != "" {
+		if _, err := os.Stat(a.BackingFile); err == nil {
+			importTmpDir, err := os.MkdirTemp("", "firestore-emulator-import-*")
+			if err != nil {
+				return fmt.Errorf("creating import temp dir: %w", err)
+			}
+			defer os.RemoveAll(importTmpDir)
+
+			if err := untar(a.BackingFile, importTmpDir); err != nil {
+				return fmt.Errorf("untarring backing file: %w", err)
+			}
+			metadataFile, err := findFileSuffix(importTmpDir, ".overall_export_metadata")
+			if err != nil {
+				return fmt.Errorf("finding metadata file: %w", err)
+			}
+			gcloudArgs = append(gcloudArgs, "--import-data="+metadataFile)
+		}
 	}
 
 	// triggerString is a substring of the line the emulator writes to stderr
@@ -116,6 +144,12 @@ func run(a args) error {
 			<-done
 		}
 		log("emulator stopped")
+		if a.BackingFile != "" {
+			log("saving backing file...")
+			if err := saveExport(exportTmpDir, a.BackingFile); err != nil {
+				return fmt.Errorf("saving backing file: %w", err)
+			}
+		}
 	case err := <-done:
 		if err != nil {
 			return fmt.Errorf("emulator exited: %w", err)
