@@ -22,6 +22,7 @@ func log(format string, a ...any) {
 type args struct {
 	Host        string `arg:"--host" default:"localhost" help:"host the Firestore emulator listens on"`
 	Port        int    `arg:"--port" default:"8080" help:"port the Firestore emulator listens on"`
+	Project     string `arg:"--project" help:"Google Cloud project ID"`
 	BackingFile string `arg:"--backing-file" placeholder:"FILE" help:"path to tar.gz file for persistent emulator data"`
 }
 
@@ -47,6 +48,9 @@ func run(a args) error {
 		"--database-mode=datastore-mode",
 		fmt.Sprintf("--host-port=%s:%d", a.Host, a.Port),
 		"--export-on-exit=" + exportTmpDir,
+	}
+	if a.Project != "" {
+		gcloudArgs = append(gcloudArgs, "--project="+a.Project)
 	}
 
 	if a.BackingFile != "" {
