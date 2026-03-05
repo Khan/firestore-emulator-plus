@@ -25,7 +25,7 @@ Then run firestore-emulator-plus using:
 go run github.com/Khan/firestore-emulator-plus
 ```
 
-# Why firestore-emulator-plus?
+## Why firestore-emulator-plus?
 
 Unlike Google's Datastore emulator, the Firestore emulator defaults to in-memory operation. It's possible to instruct the emulator to load data on startup and save an export when shutting down, but this functionality has a few issues:
 - Exports are named in a non-deterministic way, by default. The wrapper enables users to easy name the backing data file.
