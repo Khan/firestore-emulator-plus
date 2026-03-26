@@ -30,10 +30,20 @@ func Main() {
 	var a args
 	arg.MustParse(&a)
 	if err := run(a); err != nil {
+		if ee, ok := err.(*exitCodeError); ok {
+			os.Exit(ee.code)
+		}
 		log("%v", err)
 		os.Exit(1)
 	}
 }
+
+// exitCodeError signals that the process should exit with a specific code.
+// Code is expected to log any corresponding message itself, so no message is
+// included.
+type exitCodeError struct{ code int }
+
+func (e *exitCodeError) Error() string { return fmt.Sprintf("exit code %d", e.code) }
 
 func run(a args) error {
 	// Always create an export dir so the emulator saves state on a clean exit.
@@ -108,20 +118,42 @@ func run(a args) error {
 		// rather than after the ^C that the terminal echoes on Ctrl-C.
 		fmt.Fprintln(os.Stderr)
 		log("shutting down...")
+		shutdownStart := time.Now()
 		shutdown(a.Host, a.Port)
-		log("waiting for emulator to finish exporting...")
+		log("waiting for emulator to export and stop...")
 		stderrWriter.activateTrigger()
+
+		// Phase 1: wait up to 10s for the export-start log line.
+		var timedOut bool
 		select {
+		case <-stderrWriter.seenCh:
+			// Phase 2: export has started; wait up to 60s for it to finish.
+			select {
+			case <-stderrWriter.triggerCh:
+				log("export complete after %v, killing emulator process group", time.Since(shutdownStart).Truncate(time.Millisecond))
+				killProcessGroup(cmd)
+				<-done
+			case <-done:
+				log("emulator exited on its own")
+			case <-time.After(60 * time.Second):
+				log("timed out after 60s waiting for export to complete, killing emulator process group")
+				killProcessGroup(cmd)
+				<-done
+				timedOut = true
+			}
 		case <-stderrWriter.triggerCh:
-			log("export complete, killing emulator process group")
+			// If no data has been written to the emulator, the emulator won't
+			// produce an export.
+			log("emulator stopped without exporting (probably no new data was written), killing emulator process group")
 			killProcessGroup(cmd)
 			<-done
 		case <-done:
 			log("emulator exited on its own")
-		case <-time.After(30 * time.Second):
-			log("timed out waiting for export, killing emulator process group")
+		case <-time.After(10 * time.Second):
+			log("timed out after 10s waiting for export to start, killing emulator process group")
 			killProcessGroup(cmd)
 			<-done
+			timedOut = true
 		}
 		log("emulator stopped")
 		if a.BackingFile != "" {
@@ -133,6 +165,9 @@ func run(a args) error {
 			} else {
 				log("no emulator data was exported, nothing to save")
 			}
+		}
+		if timedOut {
+			return &exitCodeError{code: 2}
 		}
 	case err := <-done:
 		if err != nil {
