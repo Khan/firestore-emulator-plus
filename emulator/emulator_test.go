@@ -51,6 +51,8 @@ func runFakeGcloud() {
 		// before we emit the trigger line, avoiding a race.
 		go func() {
 			time.Sleep(100 * time.Millisecond)
+			fmt.Fprintln(os.Stderr, "INFO: Exporting emulator data to /tmp/fake-export")
+			time.Sleep(50 * time.Millisecond)
 			fmt.Fprintln(os.Stderr, "LegacySystemExit")
 			time.Sleep(50 * time.Millisecond)
 			os.Exit(0)
@@ -206,8 +208,8 @@ func TestSignalKillsProcessGroup(t *testing.T) {
 	}
 
 	ls.waitForLine(t, "shutting down...")
-	ls.waitForLine(t, "waiting for emulator to finish exporting...")
-	ls.waitForLine(t, "export complete, killing emulator process group")
+	ls.waitForLine(t, "waiting for emulator to export and stop...")
+	ls.waitForLine(t, "export complete after")
 	ls.waitForLine(t, "emulator stopped")
 
 	_ = cmd.Wait()
