@@ -12,7 +12,7 @@ import (
 )
 
 // saveExport finds the single exported data directory within exportTmpDir,
-// tars it, and writes the archive to dst.
+// tars it, and atomically replaces dst with the new archive.
 func saveExport(exportTmpDir, dst string) error {
 	entries, err := os.ReadDir(exportTmpDir)
 	if err != nil {
@@ -30,7 +30,20 @@ func saveExport(exportTmpDir, dst string) error {
 		return fmt.Errorf("no data directory found in %s", exportTmpDir)
 	}
 
-	return tarDir(dataDir, dst)
+	// Write to a temp file first, then rename into place so the destination is
+	// never left in a partially-written state. Using a fixed name means a
+	// leftover file from a previous failed run gets overwritten, if present.
+	tmpName := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".tmp")
+
+	if err := tarDir(dataDir, tmpName); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("moving backing file into place: %w", err)
+	}
+	return nil
 }
 
 // findFileSuffix walks root and returns the path of the first file whose name
